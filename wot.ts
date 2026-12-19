@@ -8,11 +8,26 @@ import { loadFollowsList, loadMuteList } from './lists'
 
 var store: UseStore
 
+/** The read-only subset of nostr-social-graph used for a two-hop lookup. */
+export type WoTGraph = {
+  getRoot(): string
+  getNonOvermutedUsersInDistanceOrder(maxDistance: number): Iterable<string>
+}
+
 /**
- * Returns a set of all pubkeys in another pubkey's naïve "web-of-trust",
- * i.e. all follows and follows of follows (except for mutes).
- **/
-export async function loadWoT(pubkey: string): Promise<Set<string>> {
+ * Load a user's web of trust. If the app already maintains a SocialGraph,
+ * read its current two-hop neighborhood with its mute and propagation policy.
+ * This path neither queries relays nor reads or updates the list cache.
+ * Otherwise, use the existing cached follow-list lookup.
+ */
+export async function loadWoT(pubkey: string, graph?: WoTGraph): Promise<Set<string>> {
+  if (graph) {
+    if (graph.getRoot() !== pubkey) throw new Error('WoT graph root does not match pubkey')
+    const members = new Set(graph.getNonOvermutedUsersInDistanceOrder(2))
+    members.delete(pubkey)
+    return members
+  }
+
   if (!store) store = createStore(`@nostr/gadgets/wot`, 'cache')
 
   const now = Date.now() / 1000
