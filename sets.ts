@@ -274,7 +274,7 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
   )
 
   return async function (pubkey: string, hints: string[] = [], forceUpdate?: boolean): Promise<SetResult<I>> {
-    let relays: string[] = hints
+    let relays: string[] = [...hints]
 
     const rl = await loadRelayList(pubkey, hints)
     relays.push(...relayPicker(filterPurgatory(rl.items, kind), kind))
