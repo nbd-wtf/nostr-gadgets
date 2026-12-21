@@ -665,7 +665,8 @@ export function makeListFetcher<I>(
       if (refreshStyle) dataloader.clear(req)
       return await dataloader.load(req)
     } else {
-      const rl = await loadRelayList(pubkey, hints, refreshStyle)
+      // only pass booleans along: an event given here belongs to this list's kind, not to kind:10002
+      const rl = await loadRelayList(pubkey, hints, typeof refreshStyle === 'boolean' ? refreshStyle : undefined)
       relays.push(...relayPicker(filterPurgatory(rl.items, kind), kind))
 
       const req = { target: pubkey, relays, refreshStyle, defaultItems }
@@ -742,7 +743,11 @@ async function loadAddressableSets<I>(
   for (const g of groups.values()) {
     const promise = (async () => {
       const sample = g.items[0].item
-      const rl = await loadRelayList(g.pubkey, sample.relays || [], refreshStyle as any)
+      const rl = await loadRelayList(
+        g.pubkey,
+        sample.relays || [],
+        typeof refreshStyle === 'boolean' ? refreshStyle : undefined,
+      )
       const relays = [...(sample.relays || []), ...relayPicker(filterPurgatory(rl.items, g.kind), g.kind)].slice(0, 4)
 
       const dTags = [...new Set(g.items.map(f => f.item.identifier))]
