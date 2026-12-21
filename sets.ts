@@ -181,13 +181,13 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
 
         // set since on each relay filter: minimum lastAttempt across targets for each relay
         for (const filter of Object.values(filterByRelay)) {
-          let minSince: number = 0
+          let minSince: number | undefined
           for (const author of filter.authors || []) {
-            const entry = toFetch[author]
-            if (minSince === undefined || entry.since < minSince) minSince = entry.since
+            const since = toFetch[author].since || 0
+            if (minSince === undefined || since < minSince) minSince = since
           }
 
-          if (minSince > 0) {
+          if (minSince) {
             filter.since = minSince
           }
         }
