@@ -586,6 +586,16 @@ export function makeListFetcher<I>(
           }
         }
 
+        // with no relays to ask the subscription would never close, so resolve with placeholders now
+        if (Object.keys(filterByRelay).length === 0) {
+          for (const entry of Object.values(toFetch)) {
+            if (entry.resolved) continue
+            entry.resolve({ items: entry.req.defaultItems || [], event: null, [isFresh]: false })
+            entry.resolved = true
+          }
+          return
+        }
+
         try {
           let handle: SubCloser | undefined
 
@@ -752,6 +762,15 @@ async function loadAddressableSets<I>(
 
       const dTags = [...new Set(g.items.map(f => f.item.identifier))]
       const filter: Filter = { kinds: [g.kind], authors: [g.pubkey], '#d': dTags }
+
+      // with no relays to ask the subscription would never close, so resolve these as empty now
+      if (relays.length === 0) {
+        for (const f of g.items) {
+          const key = keyOf(f.item)
+          if (!resolved.has(key)) resolved.set(key, buildResolved(f.item, null))
+        }
+        return
+      }
 
       return new Promise<void>(resolveGroup => {
         try {

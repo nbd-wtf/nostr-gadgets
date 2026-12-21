@@ -192,6 +192,16 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
           }
         }
 
+        // with no relays to ask the subscription would never close, so resolve with what we have now
+        if (Object.keys(filterByRelay).length === 0) {
+          for (const entry of Object.values(toFetch)) {
+            if (entry.resolved) continue
+            entry.resolve(entry.result || {})
+            entry.resolved = true
+          }
+          return
+        }
+
         try {
           let handle: SubCloser | undefined
           const savesToAwait: Promise<boolean>[] = []
