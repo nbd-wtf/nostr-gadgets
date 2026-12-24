@@ -1,4 +1,4 @@
-import { expect, test, describe, beforeAll } from 'vitest'
+import { expect, test, describe, beforeAll, afterAll, vi } from 'vitest'
 import { generateSecretKey, getPublicKey, finalizeEvent } from '@nostr/tools/pure'
 import { normalizeURL } from '@nostr/tools/utils'
 
@@ -7,7 +7,7 @@ import { loadRelayList, loadFollowsList, makeListFetcher, itemsFromTags, isFresh
 import { loadWoT } from './wot'
 import { loadRelaySets } from './sets'
 import { outboxFilterRelayBatch } from './outbox'
-import { pool, purgatory, setReplaceableStore } from './global'
+import { pool, purgatory, replaceableStore, setReplaceableStore } from './global'
 import { isHex32, globalism } from './utils'
 import { RedEventStore } from './redstore'
 import { defaultReplaceableStore } from './replaceable-store'
@@ -139,6 +139,98 @@ function testReplaceables() {
     expect(result.lastAttempt).toBeFalsy()
   })
 }
+
+describe('metadata_malformed', () => {
+  const previousStore = replaceableStore
+  const now = Math.round(Date.now() / 1000)
+  const newPubkey = () => getPublicKey(generateSecretKey())
+  const profile = content => {
+    const pubkey = newPubkey()
+    events[pubkey] = { id: '', sig: '', tags: [], kind: 0, created_at: now, pubkey, content }
+    return pubkey
+  }
+
+  const events = {}
+  let failStore = false
+  let subscribe
+
+  beforeAll(() => {
+    setReplaceableStore({
+      async loadReplaceables(specs) {
+        if (failStore) throw new Error('store failure')
+        return specs.map(([kind, pubkey]) => (kind === 0 && events[pubkey] ? [now, events[pubkey]] : [now, undefined]))
+      },
+      saveEvent: async () => true,
+      deleteReplaceable: async () => {},
+    })
+
+    // relays that never have anything
+    subscribe = vi.spyOn(pool, 'subscribeMap').mockImplementation((_, params) => {
+      setTimeout(() => params.onclose?.([]))
+      return { close() {} }
+    })
+  })
+
+  afterAll(() => {
+    vi.restoreAllMocks()
+    setReplaceableStore(previousStore)
+  })
+
+  const metadataFetches = () => subscribe.mock.calls.filter(([, params]) => params.label.includes('metadata(')).length
+
+  test('bad events do not affect the others', async () => {
+    const good = profile('{"name":"good"}')
+    const bad = ['null', '[]', '"x"', '{"nip05":42}', '{"name":{}}', '{'].map(profile)
+    const [goodUser, ...badUsers] = await Promise.all([good, ...bad].map(pk => loadNostrUser(pk)))
+    expect(goodUser.shortName).toEqual('good')
+    for (const user of badUsers) expect(user.shortName).toMatch(/^npub1/)
+    expect(badUsers[0].metadata).toEqual({})
+  })
+
+  test('invalid pubkey only rejects its own request', async () => {
+    const good = profile('{"name":"good"}')
+    const [invalid, valid] = await Promise.allSettled([loadNostrUser('nothex'), loadNostrUser(good)])
+    expect(invalid.status).toEqual('rejected')
+    expect(valid.value.shortName).toEqual('good')
+  })
+
+  test('store failure rejects and is not cached', async () => {
+    const good = profile('{"name":"good"}')
+    failStore = true
+    try {
+      await expect(loadNostrUser(good)).rejects.toThrow('store failure')
+    } finally {
+      failStore = false
+    }
+    expect((await loadNostrUser(good)).shortName).toEqual('good')
+  })
+
+  test('blank results are retried only after a while', async () => {
+    const pubkey = newPubkey()
+    const before = metadataFetches()
+    await loadNostrUser(pubkey)
+    await loadNostrUser(pubkey)
+    expect(metadataFetches()).toEqual(before + 1)
+
+    const later = Date.now() + 61 * 1000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+    try {
+      await loadNostrUser(pubkey)
+    } finally {
+      clock.mockRestore()
+    }
+    expect(metadataFetches()).toEqual(before + 2)
+  })
+
+  test('subscription failure does not hang', async () => {
+    const pubkey = newPubkey()
+    await loadRelayList(pubkey)
+    subscribe.mockImplementationOnce(() => {
+      throw new Error('subscription failure')
+    })
+    expect((await loadNostrUser(pubkey)).metadata).toEqual({})
+  })
+})
 
 test('wot', async () => {
   const wot = await loadWoT('96ae9c5b38add45212555f9ed039f2c3f2fba66e9ecd3d76d28746b0ad3df5a5')

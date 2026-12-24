@@ -3,6 +3,8 @@
  * Contains types and a function for optimized loading of profile metadata for any pubkey.
  */
 
+import LRUCache from '@fiatjaf/lru-cache/lru-cache'
+
 import DataLoader from './dataloader'
 import type { NostrEvent } from '@nostr/tools/pure'
 import { decode, npubEncode, ProfilePointer } from '@nostr/tools/nip19'
@@ -13,6 +15,11 @@ import { loadRelayList } from './lists'
 import { SubCloser } from '@nostr/tools/abstract-pool'
 
 let next = 0
+
+// when we fail to find a profile (which may be just a temporary relay failure) the blank result is only kept
+// in memory for this long (in milliseconds), after that the next call will try to fetch it again
+const BLANK_TTL = 60 * 1000
+const blankSince = new LRUCache<string, number | undefined>(2000)
 
 /**
  * ProfileMetadata contains information directly parsed from a kind:0 content. nip05 is not verified.
@@ -82,9 +89,7 @@ export type NostrUserRequest = {
  * based on kind:0.
  */
 export async function loadNostrUser(request: NostrUserRequest | string): Promise<NostrUser> {
-  if (typeof request === 'string') {
-    return metadataLoader.load({ pubkey: request })
-  } else {
+  if (typeof request !== 'string') {
     if (request.refreshStyle === null) {
       // refreshStyle === null: reset cache and return empty
       await replaceableStore.deleteReplaceable(0, request.pubkey)
@@ -98,6 +103,15 @@ export async function loadNostrUser(request: NostrUserRequest | string): Promise
     }
   }
 
+  const pubkey = typeof request === 'string' ? request : request.pubkey
+  const blankAt = blankSince.get(pubkey)
+  if (blankAt && blankAt < Date.now() - BLANK_TTL) {
+    blankSince.set(pubkey, undefined)
+    metadataLoader.clear({ pubkey })
+  }
+
+  if (typeof request === 'string') return metadataLoader.load({ pubkey: request })
+
   return metadataLoader.load(
     // tell ts that refreshStyle can't be null here
     request as Parameters<typeof metadataLoader.load>[0],
@@ -110,7 +124,7 @@ const metadataLoader = new DataLoader<
   string
 >(
   async requests =>
-    new Promise(async resolve => {
+    new Promise(async (resolve, reject) => {
       const toFetch: {
         [pubkey: string]: {
           req: NostrUserRequest
@@ -121,59 +135,86 @@ const metadataLoader = new DataLoader<
       const pendingSaves: Promise<boolean>[] = []
       const now = Math.round(Date.now() / 1000)
 
+      for (const { pubkey } of requests) blankSince.set(pubkey, undefined)
+
       // try to get from store first -- also set up the results array with defaults
       // use 3-tuple with empty dtag to get single event return type
-      const stored = (await replaceableStore.loadReplaceables(
-        requests.map(r => [0, r.pubkey, ''] as [number, string, string]),
-      )) as [number, NostrEvent][]
+      let stored: [number, NostrEvent][]
+      try {
+        stored = (await replaceableStore.loadReplaceables(
+          requests.map(r => [0, r.pubkey, ''] as [number, string, string]),
+        )) as [number, NostrEvent][]
+      } catch (err) {
+        // this rejects all the requests in the batch and removes them from the memory cache
+        reject(err)
+        return
+      }
 
-      let results: Array<Promise<NostrUser> | NostrUser | Error> = stored.map(
-        ([lastAttempt, storedEvent], i): NostrUser | Promise<NostrUser> => {
-          const req = requests[i]
+      const loadOne = (
+        req: (typeof requests)[number],
+        [lastAttempt, storedEvent]: [number, NostrEvent],
+      ): NostrUser | Promise<NostrUser> => {
+        // this throws on invalid pubkeys, so they never get to the fetching stage
+        const bare = bareNostrUser(req.pubkey)
 
-          if (typeof req.refreshStyle === 'object') {
-            // we have the event right here, so just use it
-            let nu = bareNostrUser(req.pubkey)
-            enhanceNostrUserWithEvent(nu, req.refreshStyle)
-            pendingSaves.push(replaceableStore.saveEvent(req.refreshStyle, { lastAttempt: now }))
-            return nu
-          } else if (!storedEvent) {
-            // we don't have anything for this key, fill in with a placeholder
+        if (typeof req.refreshStyle === 'object') {
+          // we have the event right here, so just use it
+          enhanceNostrUserWithEvent(bare, req.refreshStyle)
+          pendingSaves.push(
+            replaceableStore.saveEvent(req.refreshStyle, { lastAttempt: now }).catch(err => {
+              console.error('Failed to save metadata for', req.pubkey, err)
+              return false
+            }),
+          )
+          return bare
+        } else if (!storedEvent) {
+          // we don't have anything for this key, fill in with a placeholder
+          if (req.refreshStyle !== false) {
+            return new Promise(resolve => {
+              toFetch[req.pubkey] = { req, resolve, resolved: false }
+            })
+          } else {
+            // nothing was fetched, so don't let this prevent future calls from fetching
+            metadataLoader.clear(req)
+            return bare
+          }
+        } else if (req.refreshStyle === true || !lastAttempt || lastAttempt < now - 60 * 60 * 24 * 2) {
+          // we have something but it's old (2 days), so we will use it but still try to fetch a new version
+          const good = nostrUserFromEvent(storedEvent)
+          if (req.refreshStyle !== false) {
+            return new Promise(resolve => {
+              resolve(good)
+              toFetch[req.pubkey] = { req, resolve, resolved: true }
+            })
+          } else {
+            return good
+          }
+        } else {
+          const nu = nostrUserFromEvent(storedEvent)
+          if (lastAttempt < now - 60 * 60 && !nu.metadata.name && !nu.metadata.picture && !nu.metadata.about) {
+            // we have something but and it's not so old (1 hour), but it's empty, so we will try again
             if (req.refreshStyle !== false) {
               return new Promise(resolve => {
                 toFetch[req.pubkey] = { req, resolve, resolved: false }
               })
-            } else {
-              return bareNostrUser(req.pubkey)
             }
-          } else if (req.refreshStyle === true || !lastAttempt || lastAttempt < now - 60 * 60 * 24 * 2) {
-            // we have something but it's old (2 days), so we will use it but still try to fetch a new version
-            const good = nostrUserFromEvent(storedEvent)
-            if (req.refreshStyle !== false) {
-              return new Promise(resolve => {
-                resolve(good)
-                toFetch[req.pubkey] = { req, resolve, resolved: true }
-              })
-            } else {
-              return good
-            }
+            return nu
           } else {
-            const nu = nostrUserFromEvent(storedEvent)
-            if (lastAttempt < now - 60 * 60 && !nu.metadata.name && !nu.metadata.picture && !nu.metadata.about) {
-              // we have something but and it's not so old (1 hour), but it's empty, so we will try again
-              if (req.refreshStyle !== false) {
-                return new Promise(resolve => {
-                  toFetch[req.pubkey] = { req, resolve, resolved: false }
-                })
-              }
-              return nu
-            } else {
-              // this one is so good we won't try to fetch it again
-              return nu
-            }
+            // this one is so good we won't try to fetch it again
+            return nu
           }
-        },
-      )
+        }
+      }
+
+      // errors here must only affect the request that caused them, never the rest of the batch
+      const results = stored.map((entry, i): NostrUser | Promise<NostrUser> | Error => {
+        try {
+          return loadOne(requests[i], entry)
+        } catch (err) {
+          metadataLoader.clear(requests[i])
+          return err instanceof Error ? err : new Error(String(err))
+        }
+      })
 
       // wait for pendingSaves (from when an event is passed through refreshStyle)
       if (pendingSaves.length > 0) await Promise.all(pendingSaves)
@@ -215,6 +256,16 @@ const metadataLoader = new DataLoader<
         }),
       )
 
+      // resolve promises for pubkeys that didn't receive any events with their placeholder data
+      const resolveBlanks = () => {
+        for (const entry of Object.values(toFetch)) {
+          if (entry.resolved) continue
+          entry.resolved = true
+          blankSince.set(entry.req.pubkey, Date.now())
+          entry.resolve(bareNostrUser(entry.req.pubkey))
+        }
+      }
+
       try {
         let handle: SubCloser | undefined
         const requestMap = Object.entries(pubkeysByRelay).map(([relay, pubkeys]) => ({
@@ -225,22 +276,21 @@ const metadataLoader = new DataLoader<
         handle = pool.subscribeMap(requestMap, {
           label: `${label ? label + ':' : ''}metadata(${requests.length})`,
           onevent(evt) {
-            const nu = nostrUserFromEvent(evt)
-            toFetch[evt.pubkey].resolve(nu)
-            toFetch[evt.pubkey].resolved = true
+            const entry = toFetch[evt.pubkey]
+            if (!entry) return
+
+            entry.resolve(nostrUserFromEvent(evt))
+            entry.resolved = true
             replaceableStore.saveEvent(evt, { lastAttempt: now })
           },
           oneose() {
             handle?.close?.()
           },
           onclose() {
-            // resolve promises for pubkeys that didn't receive any events with their placeholder data
-            for (const { req, resolve, resolved } of Object.values(toFetch)) {
-              if (resolved) continue
+            const blanks = Object.values(toFetch).filter(({ resolved }) => !resolved)
+            resolveBlanks()
 
-              const placeholder = bareNostrUser(req.pubkey)
-              resolve(placeholder)
-
+            for (const { req } of blanks) {
               // save blank events for pubkeys that didn't receive any events (they won't be really saved)
               replaceableStore.saveEvent(
                 {
@@ -258,11 +308,9 @@ const metadataLoader = new DataLoader<
           },
         })
       } catch (err) {
-        for (let i = 0; i < results.length; i++) {
-          results[i] = err as Error
-        }
-        if (pendingSaves.length > 0) Promise.all(pendingSaves).then(() => resolve(results))
-        else resolve(results)
+        // results were already handed out at this point, so all we can do is settle the pending ones
+        console.error('Failed to fetch metadata', err)
+        resolveBlanks()
       }
     }),
   {
@@ -270,19 +318,25 @@ const metadataLoader = new DataLoader<
   },
 )
 
+// people can put anything in their kind:0 content, so fields are not guaranteed to be strings
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
 function enhanceNostrUserWithEvent(nu: NostrUser, evt: NostrEvent) {
   let md: any = {}
   try {
-    md = JSON.parse(evt.content)
+    const parsed = JSON.parse(evt.content)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) md = parsed
   } catch {
     /**/
   }
 
   nu.metadata = md
-  nu.shortName = md.name || md.display_name || md.nip05?.split('@')?.[0] || nu.shortName
+  nu.shortName = str(md.name) || str(md.display_name) || str(md.nip05).split('@')[0] || nu.shortName
   nu.lastUpdated = evt.created_at
 
-  if (md.picture) nu.image = md.picture
+  if (str(md.picture)) nu.image = md.picture
 }
 
 export function nostrUserFromEvent(evt: NostrEvent): NostrUser {
