@@ -7,7 +7,7 @@ import type { NostrEvent } from '@nostr/tools/core'
 import type { Filter } from '@nostr/tools/filter'
 import type { SubCloser } from '@nostr/tools/abstract-pool'
 
-import DataLoader from './dataloader'
+import DataLoader, { BLANK_TTL } from './dataloader'
 
 import { pool, label, filterPurgatory, relayPicker, replaceableStore } from './global'
 import { normalizeURL } from '@nostr/tools/utils'
@@ -86,9 +86,26 @@ export const loadEmojiSets: SetFetcher<Emoji> = makeSetFetcher<Emoji>(
 export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => I[]): SetFetcher<I> {
   type Request = { target: string; relays: string[]; forceUpdate?: boolean }
 
+  // a set that can't be parsed is skipped, so it doesn't affect other sets or other pubkeys
+  const buildSet = (dTag: string, evt: NostrEvent): ResolvedSet<I> | undefined => {
+    try {
+      return {
+        pointer: { identifier: dTag, pubkey: evt.pubkey, kind },
+        event: evt,
+        items: process(evt),
+        title: (evt.tags.find(t => t[0] === 'title')?.[1] ?? dTag) || '',
+        image: evt.tags.find(t => t[0] === 'image')?.[1],
+        description: evt.tags.find(t => t[0] === 'description')?.[1],
+      }
+    } catch (err) {
+      console.error('Failed to parse set', evt, err)
+      return undefined
+    }
+  }
+
   const dataloader = new DataLoader<Request, Promise<SetResult<I>> | SetResult<I>, string>(
     requests =>
-      new Promise(async resolve => {
+      new Promise(async (resolve, reject) => {
         const toFetch: {
           [target: string]: {
             req: Request & { index: number }
@@ -101,9 +118,16 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
         let now = Math.round(Date.now() / 1000)
 
         // try to get from store first -- 2-tuple returns all events for 3xxxx kinds as bundle
-        const stored = (await replaceableStore.loadReplaceables(
-          requests.map(r => [kind, r.target] as [number, string]),
-        )) as [number, NostrEvent[]][]
+        let stored: [number, NostrEvent[]][]
+        try {
+          stored = (await replaceableStore.loadReplaceables(
+            requests.map(r => [kind, r.target] as [number, string]),
+          )) as [number, NostrEvent[]][]
+        } catch (err) {
+          // this rejects all the requests in the batch and removes them from the memory cache
+          reject(err as Error)
+          return
+        }
 
         let results = stored.map(([lastAttempt, events], i): SetResult<I> | Promise<SetResult<I>> => {
           const req = requests[i] as Request & { index: number }
@@ -115,27 +139,25 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
             const dTag = evt.tags.find(t => t[0] === 'd')?.[1] || ''
             const existing = result[dTag]
             if (!existing || existing.event!.created_at < evt.created_at) {
-              result[dTag] = {
-                pointer: { identifier: dTag, pubkey: evt.pubkey, kind },
-                event: evt,
-                items: process(evt),
-                title: (evt.tags.find(t => t[0] === 'title')?.[1] ?? dTag) || '',
-                image: evt.tags.find(t => t[0] === 'image')?.[1],
-                description: evt.tags.find(t => t[0] === 'description')?.[1],
-              }
+              const set = buildSet(dTag, evt)
+              if (set) result[dTag] = set
             }
           }
 
           if (Object.keys(result).length === 0) {
             // we don't have anything for this key, fill in with empty object
-            if (req.forceUpdate === false) return {}
-            else
+            if (req.forceUpdate === false) {
+              // nothing was fetched, so don't let this prevent future calls from fetching
+              dataloader.clear(req)
+              return {}
+            } else
               return new Promise(resolve => {
                 toFetch[req.target] = {
                   req,
                   resolve,
                   resolved: false,
-                  since: req.forceUpdate === true ? 0 : lastAttempt,
+                  // the last attempt may have failed, so using it here could prevent us from ever finding old sets
+                  since: 0,
                 }
               })
           } else if (req.forceUpdate || !lastAttempt || lastAttempt < now - 60 * 60 * 24 * 2) {
@@ -162,6 +184,16 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
         resolve(results)
 
         if (Object.keys(toFetch).length === 0) return
+
+        // resolve pending fetches with the accumulated result (or empty)
+        const resolvePending = () => {
+          for (const entry of Object.values(toFetch)) {
+            if (entry.resolved) continue
+            entry.resolved = true
+            if (!entry.result || Object.keys(entry.result).length === 0) dataloader.expire(entry.req, BLANK_TTL)
+            entry.resolve(entry.result || {})
+          }
+        }
 
         const filterByRelay: { [url: string]: Filter } = {}
         for (const {
@@ -194,11 +226,7 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
 
         // with no relays to ask the subscription would never close, so resolve with what we have now
         if (Object.keys(filterByRelay).length === 0) {
-          for (const entry of Object.values(toFetch)) {
-            if (entry.resolved) continue
-            entry.resolve(entry.result || {})
-            entry.resolved = true
-          }
+          resolvePending()
           return
         }
 
@@ -221,14 +249,9 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
 
                 const existing = entry.result[dTag]
                 if (!existing || existing.event!.created_at < evt.created_at) {
-                  entry.result[dTag] = {
-                    pointer: { identifier: dTag, pubkey: evt.pubkey, kind },
-                    event: evt,
-                    items: process(evt),
-                    title: (evt.tags.find(t => t[0] === 'title')?.[1] ?? dTag) || '',
-                    image: evt.tags.find(t => t[0] === 'image')?.[1],
-                    description: evt.tags.find(t => t[0] === 'description')?.[1],
-                  }
+                  const set = buildSet(dTag, evt)
+                  if (!set) return
+                  entry.result[dTag] = set
                   savesToAwait.push(replaceableStore.saveEvent(evt, { lastAttempt: now }))
                   pubkeysThatReceivedEvents.add(evt.pubkey)
                 }
@@ -237,12 +260,10 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
                 handle?.close()
               },
               async onclose() {
-                for (const { req, resolve, resolved, result } of Object.values(toFetch)) {
-                  if (resolved) continue
+                const pending = Object.values(toFetch).filter(({ resolved }) => !resolved)
+                resolvePending()
 
-                  // resolve fresh fetches with accumulated result (or empty)
-                  resolve(result || {})
-
+                for (const { req } of pending) {
                   // for pubkeys that didn't receive any events, update lastAttempt so we don't keep retrying
                   if (!pubkeysThatReceivedEvents.has(req.target)) {
                     replaceableStore.saveEvent(
@@ -265,7 +286,9 @@ export function makeSetFetcher<I>(kind: number, process: (event: NostrEvent) => 
             },
           )
         } catch (err) {
-          resolve(results.map(_ => err as Error))
+          // results were already handed out at this point, so all we can do is settle the pending ones
+          console.error('Failed to fetch kind', kind, err)
+          resolvePending()
         }
       }),
     {

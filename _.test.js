@@ -3,9 +3,9 @@ import { generateSecretKey, getPublicKey, finalizeEvent } from '@nostr/tools/pur
 import { normalizeURL } from '@nostr/tools/utils'
 
 import { loadNostrUser } from './metadata'
-import { loadRelayList, loadFollowsList, makeListFetcher, itemsFromTags, isFresh } from './lists'
+import { loadRelayList, loadFollowsList, loadBlossomServers, makeListFetcher, itemsFromTags, isFresh } from './lists'
 import { loadWoT } from './wot'
-import { loadRelaySets } from './sets'
+import { loadRelaySets, makeSetFetcher } from './sets'
 import { outboxFilterRelayBatch } from './outbox'
 import { pool, purgatory, replaceableStore, setReplaceableStore } from './global'
 import { isHex32, globalism } from './utils'
@@ -229,6 +229,212 @@ describe('metadata_malformed', () => {
       throw new Error('subscription failure')
     })
     expect((await loadNostrUser(pubkey)).metadata).toEqual({})
+  })
+})
+
+describe('lists_sets_malformed', () => {
+  const previousStore = replaceableStore
+  const now = Math.round(Date.now() / 1000)
+  const newPubkey = () => getPublicKey(generateSecretKey())
+  const makeEvent = (kind, tags, pubkey = newPubkey()) => ({
+    id: '',
+    sig: '',
+    content: '',
+    kind,
+    created_at: now,
+    pubkey,
+    tags,
+  })
+  const save = (kind, tags) => {
+    const event = makeEvent(kind, tags)
+    stored[kind + event.pubkey] = event
+    return event.pubkey
+  }
+
+  const stored = {}
+  let failStore = false
+  let subscribe
+
+  beforeAll(() => {
+    setReplaceableStore({
+      async loadReplaceables(specs) {
+        if (failStore) throw new Error('store failure')
+        return specs.map(([kind, pubkey, dtag]) => {
+          const event = stored[kind + pubkey]
+          return [now, dtag === undefined ? (event ? [event] : []) : event]
+        })
+      },
+      saveEvent: async () => true,
+      deleteReplaceable: async () => {},
+    })
+
+    // relays that never have anything
+    subscribe = vi.spyOn(pool, 'subscribeMap').mockImplementation((_, params) => {
+      setTimeout(() => params.onclose?.([]))
+      return { close() {} }
+    })
+  })
+
+  afterAll(() => {
+    vi.restoreAllMocks()
+    setReplaceableStore(previousStore)
+  })
+
+  const callsFor = kind => subscribe.mock.calls.filter(([, params]) => params.label.includes(`kind:${kind}:`))
+
+  // answers requests for the given kind with the given event
+  const respondWith = event =>
+    subscribe.mockImplementation((_, params) => {
+      setTimeout(() => {
+        if (params.label.includes(`kind:${event.kind}:`)) params.onevent(event)
+        params.onclose?.([])
+      })
+      return { close() {} }
+    })
+  const respondNothing = () =>
+    subscribe.mockImplementation((_, params) => {
+      setTimeout(() => params.onclose?.([]))
+      return { close() {} }
+    })
+
+  const throwingParser = event => {
+    if (event.tags.some(t => t[0] === 'bad')) throw new Error('parser failure')
+    return ['ok']
+  }
+
+  test('invalid urls are skipped', async () => {
+    const good = save(10002, [['r', 'wss://good.example']])
+    const mixed = save(10002, [
+      ['r', 'http://[bad'],
+      ['r', 'wss://good.example'],
+    ])
+    const [a, b] = await Promise.all([loadRelayList(good), loadRelayList(mixed)])
+    expect(a.items.length).toEqual(1)
+    expect(b.items).toEqual(a.items)
+
+    const servers = save(10063, [
+      ['server', 'http://[bad'],
+      ['server', 'https://good.example'],
+      ['server'],
+      ['other', 'https://good.example'],
+    ])
+    expect((await loadBlossomServers(servers)).items).toEqual(['https://good.example/'])
+  })
+
+  test('list parser failure only rejects its own request', async () => {
+    const load = makeListFetcher(10991, ['wss://relay.example'], throwingParser)
+    const good = save(10991, [])
+    const bad = save(10991, [['bad']])
+    const [a, b] = await Promise.allSettled([load(good), load(bad)])
+    expect(a.value.items).toEqual(['ok'])
+    expect(b.status).toEqual('rejected')
+
+    const downloaded = makeEvent(10991, [['bad']])
+    respondWith(downloaded)
+    try {
+      await expect(load(downloaded.pubkey)).rejects.toThrow('parser failure')
+    } finally {
+      respondNothing()
+    }
+  })
+
+  test('set parser failure only skips that set', async () => {
+    const load = makeSetFetcher(30991, throwingParser)
+    const good = save(30991, [['d', 'x']])
+    const bad = save(30991, [['d', 'x'], ['bad']])
+    const [a, b] = await Promise.all([load(good), load(bad)])
+    expect(a.x.items).toEqual(['ok'])
+    expect(b).toEqual({})
+  })
+
+  test('list store failure rejects and is not cached', async () => {
+    const load = makeListFetcher(10992, ['wss://relay.example'], () => ['ok'])
+    const good = save(10992, [])
+    await loadRelayList(good) // so only the store read below fails
+    failStore = true
+    try {
+      await expect(load(good)).rejects.toThrow('store failure')
+    } finally {
+      failStore = false
+    }
+    expect((await load(good)).items).toEqual(['ok'])
+  })
+
+  test('set store failure rejects and is not cached', async () => {
+    const load = makeSetFetcher(30992, () => ['ok'])
+    const good = save(30992, [['d', 'x']])
+    await loadRelayList(good)
+    failStore = true
+    try {
+      await expect(load(good)).rejects.toThrow('store failure')
+    } finally {
+      failStore = false
+    }
+    expect((await load(good)).x.items).toEqual(['ok'])
+  })
+
+  const testBlankRetry = async (load, event, isFound) => {
+    const { kind, pubkey } = event
+    expect(isFound(await load(pubkey, ['wss://relay.example']))).toBeFalsy()
+    expect(isFound(await load(pubkey, ['wss://relay.example']))).toBeFalsy()
+    expect(callsFor(kind).length).toEqual(1)
+
+    respondWith(event)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61 * 1000)
+    try {
+      expect(isFound(await load(pubkey, ['wss://relay.example']))).toBeTruthy()
+    } finally {
+      clock.mockRestore()
+      respondNothing()
+    }
+    expect(callsFor(kind).length).toEqual(2)
+    // the previous failed attempt must not hide older events
+    for (const { filter } of callsFor(kind)[1][0]) expect(filter.since).toBeUndefined()
+  }
+
+  test('blank lists are retried only after a while', () =>
+    testBlankRetry(
+      makeListFetcher(10993, [], () => ['ok']),
+      makeEvent(10993, []),
+      res => res.event,
+    ))
+
+  test('blank sets are retried only after a while', () =>
+    testBlankRetry(
+      makeSetFetcher(30993, () => ['ok']),
+      makeEvent(30993, [['d', 'x']]),
+      res => res.x,
+    ))
+
+  test('cache-only misses do not prevent fetching', async () => {
+    const list = makeEvent(10994, [])
+    const set = makeEvent(30994, [['d', 'x']])
+    const loadList = makeListFetcher(10994, ['wss://relay.example'], () => ['ok'])
+    const loadSet = makeSetFetcher(30994, () => ['ok'])
+    expect((await loadList(list.pubkey, [], false)).event).toEqual(null)
+    expect(await loadSet(set.pubkey, ['wss://relay.example'], false)).toEqual({})
+    try {
+      respondWith(list)
+      expect((await loadList(list.pubkey)).event).toEqual(list)
+      respondWith(set)
+      expect((await loadSet(set.pubkey, ['wss://relay.example'])).x.event).toEqual(set)
+    } finally {
+      respondNothing()
+    }
+  })
+
+  test('subscription failure does not hang', async () => {
+    const pubkey = newPubkey()
+    await loadRelayList(pubkey)
+    const fail = () => {
+      throw new Error('subscription failure')
+    }
+    const loadList = makeListFetcher(10995, ['wss://relay.example'], () => ['ok'])
+    const loadSet = makeSetFetcher(30995, () => ['ok'])
+    subscribe.mockImplementationOnce(fail)
+    expect((await loadList(pubkey)).event).toEqual(null)
+    subscribe.mockImplementationOnce(fail)
+    expect(await loadSet(pubkey, ['wss://relay.example'])).toEqual({})
   })
 })
 

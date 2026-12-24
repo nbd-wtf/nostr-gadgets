@@ -36,6 +36,7 @@ class DataLoader<K, V, C = K> {
   _maxBatchSize: number
   _cacheKeyFn: (key: K) => C
   _cacheMap: CacheMap<C, Promise<V>>
+  _expirations: LRUCache<C, number | undefined>
   _batch: Batch<K, V> | null
 
   constructor(batchLoadFn: BatchLoadFn<K, V>, options: Options<K, V, C>) {
@@ -62,6 +63,7 @@ class DataLoader<K, V, C = K> {
         _cache.clear()
       },
     }
+    this._expirations = new LRUCache<C, number | undefined>(2000)
     this._batch = null
   }
 
@@ -75,6 +77,9 @@ class DataLoader<K, V, C = K> {
 
     const batch = getCurrentBatch(this)
     const cacheKey: C = this._cacheKeyFn(key)
+
+    const expiration = this._expirations.get(cacheKey)
+    if (expiration && expiration <= Date.now()) this.clear(key)
 
     // If caching and there is a cache-hit, return cached Promise.
     const cachedPromise = this._cacheMap.get(cacheKey)
@@ -96,6 +101,7 @@ class DataLoader<K, V, C = K> {
 
     // If caching, cache this promise.
     this._cacheMap.set(cacheKey as C, promise)
+    this._expirations.set(cacheKey, undefined)
 
     return promise
   }
@@ -109,7 +115,17 @@ class DataLoader<K, V, C = K> {
     if (cacheMap) {
       const cacheKey = this._cacheKeyFn(key)
       cacheMap.delete(cacheKey)
+      this._expirations.set(cacheKey, undefined)
     }
+    return this
+  }
+
+  /**
+   * Makes the cached value at `key` be forgotten after `ttl` milliseconds, such that the next `load()` after
+   * that will call the batch function again.
+   */
+  expire(key: K, ttl: number): this {
+    this._expirations.set(this._cacheKeyFn(key), Date.now() + ttl)
     return this
   }
 }
@@ -244,5 +260,11 @@ function resolveCacheHits(batch: Batch<any, any>) {
     }
   }
 }
+
+/**
+ * When we fail to find something (which may be just a temporary relay failure) the blank result is only kept in
+ * memory for this long (in milliseconds), after that the next call will try to fetch it again.
+ */
+export const BLANK_TTL = 60 * 1000
 
 export default DataLoader

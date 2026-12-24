@@ -3,7 +3,7 @@
  * Contains functions for optimized fetching of replaceable lists associated with a pubkey.
  */
 
-import DataLoader from './dataloader'
+import DataLoader, { BLANK_TTL } from './dataloader'
 import type { NostrEvent } from '@nostr/tools/core'
 import type { Filter } from '@nostr/tools/filter'
 import type { SubCloser } from '@nostr/tools/abstract-pool'
@@ -257,13 +257,14 @@ export const loadBookmarks: ListFetcher<string> = makeListFetcher<string>(
   }),
 )
 
-export const loadBlossomServers: ListFetcher<string> = makeListFetcher<string>(10063, [], event =>
-  event
-    ? event.tags
-        .filter(([k, v]) => k === 'server' && v)
-        .map(([, url]) => 'http' + normalizeURL(url).substring(2 /* 'ws' */))
-        .filter(Boolean)
-    : [],
+export const loadBlossomServers: ListFetcher<string> = makeListFetcher<string>(
+  10063,
+  [],
+  itemsFromTags<string>((tag: string[]): string | undefined => {
+    if (tag[0] === 'server' && tag[1]) {
+      return 'http' + normalizeURL(tag[1]).substring(2 /* 'ws' */)
+    }
+  }),
 )
 
 export type Emoji = {
@@ -472,11 +473,23 @@ export const loadInstalledSlashCommandsList: ListFetcher<AddressPointer> = makeL
   }),
 )
 
+/**
+ * itemsFromTags turns a function that parses a single tag into a function that parses all the tags of an event.
+ * Tags for which the given function returns undefined or throws (e.g. because of an invalid URL) are skipped.
+ */
 export function itemsFromTags<I>(
   tagProcessor: (tag: string[]) => I | undefined,
 ): (event: NostrEvent | undefined) => I[] {
+  const safeProcessor = (tag: string[]): I | undefined => {
+    try {
+      return tagProcessor(tag)
+    } catch {
+      return undefined
+    }
+  }
+
   return (event: NostrEvent | undefined) => {
-    const items = event ? event.tags.map(tagProcessor).filter(identity) : []
+    const items = event ? event.tags.map(safeProcessor).filter(identity) : []
     return items as I[]
   }
 }
@@ -498,11 +511,11 @@ export function makeListFetcher<I>(
 
   const dataloader = new DataLoader<Request, Promise<ListResult<I>> | ListResult<I>, string>(
     requests =>
-      new Promise(async resolve => {
+      new Promise(async (resolve, reject) => {
         const toFetch: {
           [target: string]: {
             req: Request & { index: number }
-            resolve: (result: ListResult<I>) => void
+            resolve: (result: ListResult<I> | Promise<ListResult<I>>) => void
             resolved: boolean
           }
         } = {}
@@ -511,46 +524,70 @@ export function makeListFetcher<I>(
 
         // try to get from store first -- also set up the results array with defaults
         // use 3-tuple with empty dtag to get single event return type
-        const stored = (await replaceableStore.loadReplaceables(
-          requests.map(r => [kind, r.target, ''] as [number, string, string]),
-        )) as [number, NostrEvent][]
+        let stored: [number, NostrEvent][]
+        try {
+          stored = (await replaceableStore.loadReplaceables(
+            requests.map(r => [kind, r.target, ''] as [number, string, string]),
+          )) as [number, NostrEvent][]
+        } catch (err) {
+          // this rejects all the requests in the batch and removes them from the memory cache
+          reject(err as Error)
+          return
+        }
 
-        let results: Array<Promise<ListResult<I>> | ListResult<I> | Error> = stored.map(
-          ([lastAttempt, storedEvent], i): ListResult<I> | Promise<ListResult<I>> => {
-            const req = requests[i] as Request & { index: number }
-            req.index = i
-
-            if (typeof req.refreshStyle === 'object') {
-              // we have the event right here, so just use it
-              const final = { event: req.refreshStyle, items: process(req.refreshStyle), [isFresh]: true }
-              pendingSaves.push(replaceableStore.saveEvent(req.refreshStyle, { lastAttempt: now }))
-              return final
-            } else if (!storedEvent) {
-              // we don't have anything for this key, fill in with a placeholder
-              if (req.refreshStyle !== false) {
-                return new Promise(resolve => {
-                  toFetch[req.target] = { req, resolve, resolved: false }
-                })
-              } else {
-                return { items: req.defaultItems || [], event: null, [isFresh]: false }
-              }
-            } else if (req.refreshStyle === true || !lastAttempt || lastAttempt < now - 60 * 60 * 24 * 2) {
-              // we have something but it's old (2 days), so we will use it but still try to fetch a new version
-              const good = { event: storedEvent, items: process(storedEvent), [isFresh]: false }
-              if (req.refreshStyle !== false) {
-                return new Promise(resolve => {
-                  resolve(good)
-                  toFetch[req.target] = { req, resolve, resolved: true }
-                })
-              } else {
-                return good
-              }
+        const loadOne = (
+          req: Request & { index: number },
+          [lastAttempt, storedEvent]: [number, NostrEvent],
+        ): ListResult<I> | Promise<ListResult<I>> => {
+          if (typeof req.refreshStyle === 'object') {
+            // we have the event right here, so just use it
+            const final = { event: req.refreshStyle, items: process(req.refreshStyle), [isFresh]: true }
+            pendingSaves.push(
+              replaceableStore.saveEvent(req.refreshStyle, { lastAttempt: now }).catch(err => {
+                console.error('Failed to save kind', kind, 'for', req.target, err)
+                return false
+              }),
+            )
+            return final
+          } else if (!storedEvent) {
+            // we don't have anything for this key, fill in with a placeholder
+            if (req.refreshStyle !== false) {
+              return new Promise(resolve => {
+                toFetch[req.target] = { req, resolve, resolved: false }
+              })
             } else {
-              // this one is so good we won't try to fetch it again
-              return { event: storedEvent, items: process(storedEvent), [isFresh]: false }
+              // nothing was fetched, so don't let this prevent future calls from fetching
+              dataloader.clear(req)
+              return { items: req.defaultItems || [], event: null, [isFresh]: false }
             }
-          },
-        )
+          } else if (req.refreshStyle === true || !lastAttempt || lastAttempt < now - 60 * 60 * 24 * 2) {
+            // we have something but it's old (2 days), so we will use it but still try to fetch a new version
+            const good = { event: storedEvent, items: process(storedEvent), [isFresh]: false }
+            if (req.refreshStyle !== false) {
+              return new Promise(resolve => {
+                resolve(good)
+                toFetch[req.target] = { req, resolve, resolved: true }
+              })
+            } else {
+              return good
+            }
+          } else {
+            // this one is so good we won't try to fetch it again
+            return { event: storedEvent, items: process(storedEvent), [isFresh]: false }
+          }
+        }
+
+        // errors here must only affect the request that caused them, never the rest of the batch
+        const results = stored.map((entry, i): ListResult<I> | Promise<ListResult<I>> | Error => {
+          const req = requests[i] as Request & { index: number }
+          req.index = i
+          try {
+            return loadOne(req, entry)
+          } catch (err) {
+            dataloader.clear(req)
+            return err instanceof Error ? err : new Error(String(err))
+          }
+        })
 
         // wait for pendingSaves (from when an event is passed through refreshStyle)
         if (pendingSaves.length > 0) await Promise.all(pendingSaves)
@@ -560,6 +597,16 @@ export function makeListFetcher<I>(
 
         if (Object.keys(toFetch).length === 0) {
           return
+        }
+
+        // resolve promises for targets that didn't receive any events with their placeholder data
+        const resolveBlanks = () => {
+          for (const entry of Object.values(toFetch)) {
+            if (entry.resolved) continue
+            entry.resolved = true
+            dataloader.expire(entry.req, BLANK_TTL)
+            entry.resolve({ items: entry.req.defaultItems || [], event: null, [isFresh]: false })
+          }
         }
 
         const filterByRelay: { [url: string]: Filter } = {}
@@ -588,11 +635,7 @@ export function makeListFetcher<I>(
 
         // with no relays to ask the subscription would never close, so resolve with placeholders now
         if (Object.keys(filterByRelay).length === 0) {
-          for (const entry of Object.values(toFetch)) {
-            if (entry.resolved) continue
-            entry.resolve({ items: entry.req.defaultItems || [], event: null, [isFresh]: false })
-            entry.resolved = true
-          }
+          resolveBlanks()
           return
         }
 
@@ -608,8 +651,15 @@ export function makeListFetcher<I>(
                 if (!entry) return
 
                 if (!entry.resolved) {
-                  entry.resolve({ event: evt, items: process(evt), [isFresh]: true })
                   entry.resolved = true
+                  try {
+                    entry.resolve({ event: evt, items: process(evt), [isFresh]: true })
+                  } catch (err) {
+                    // the parser can't handle this event, same as when that happens with a stored event
+                    dataloader.clear(entry.req)
+                    entry.resolve(Promise.reject(err))
+                    return
+                  }
                 }
                 // a stale stored list was already handed out (resolved from the start):
                 // save what came anyway, the store keeps the newest
@@ -619,13 +669,10 @@ export function makeListFetcher<I>(
                 handle?.close()
               },
               async onclose() {
-                // resolve promises for targets that didn't receive any events with their placeholder data
-                for (const { req, resolve, resolved } of Object.values(toFetch)) {
-                  if (resolved) continue
+                const blanks = Object.values(toFetch).filter(({ resolved }) => !resolved)
+                resolveBlanks()
 
-                  const placeholder = { items: req.defaultItems || [], event: null, [isFresh]: false }
-                  resolve(placeholder)
-
+                for (const { req } of blanks) {
                   // save blank events for targets that didn't receive any events (they won't be really saved)
                   replaceableStore.saveEvent(
                     {
@@ -644,7 +691,9 @@ export function makeListFetcher<I>(
             },
           )
         } catch (err) {
-          resolve(results.map(_ => err as Error))
+          // results were already handed out at this point, so all we can do is settle the pending ones
+          console.error('Failed to fetch kind', kind, err)
+          resolveBlanks()
         }
       }),
     {

@@ -3,9 +3,7 @@
  * Contains types and a function for optimized loading of profile metadata for any pubkey.
  */
 
-import LRUCache from '@fiatjaf/lru-cache/lru-cache'
-
-import DataLoader from './dataloader'
+import DataLoader, { BLANK_TTL } from './dataloader'
 import type { NostrEvent } from '@nostr/tools/pure'
 import { decode, npubEncode, ProfilePointer } from '@nostr/tools/nip19'
 
@@ -15,11 +13,6 @@ import { loadRelayList } from './lists'
 import { SubCloser } from '@nostr/tools/abstract-pool'
 
 let next = 0
-
-// when we fail to find a profile (which may be just a temporary relay failure) the blank result is only kept
-// in memory for this long (in milliseconds), after that the next call will try to fetch it again
-const BLANK_TTL = 60 * 1000
-const blankSince = new LRUCache<string, number | undefined>(2000)
 
 /**
  * ProfileMetadata contains information directly parsed from a kind:0 content. nip05 is not verified.
@@ -89,7 +82,9 @@ export type NostrUserRequest = {
  * based on kind:0.
  */
 export async function loadNostrUser(request: NostrUserRequest | string): Promise<NostrUser> {
-  if (typeof request !== 'string') {
+  if (typeof request === 'string') {
+    return metadataLoader.load({ pubkey: request })
+  } else {
     if (request.refreshStyle === null) {
       // refreshStyle === null: reset cache and return empty
       await replaceableStore.deleteReplaceable(0, request.pubkey)
@@ -102,15 +97,6 @@ export async function loadNostrUser(request: NostrUserRequest | string): Promise
       )
     }
   }
-
-  const pubkey = typeof request === 'string' ? request : request.pubkey
-  const blankAt = blankSince.get(pubkey)
-  if (blankAt && blankAt < Date.now() - BLANK_TTL) {
-    blankSince.set(pubkey, undefined)
-    metadataLoader.clear({ pubkey })
-  }
-
-  if (typeof request === 'string') return metadataLoader.load({ pubkey: request })
 
   return metadataLoader.load(
     // tell ts that refreshStyle can't be null here
@@ -134,8 +120,6 @@ const metadataLoader = new DataLoader<
       } = {}
       const pendingSaves: Promise<boolean>[] = []
       const now = Math.round(Date.now() / 1000)
-
-      for (const { pubkey } of requests) blankSince.set(pubkey, undefined)
 
       // try to get from store first -- also set up the results array with defaults
       // use 3-tuple with empty dtag to get single event return type
@@ -261,7 +245,7 @@ const metadataLoader = new DataLoader<
         for (const entry of Object.values(toFetch)) {
           if (entry.resolved) continue
           entry.resolved = true
-          blankSince.set(entry.req.pubkey, Date.now())
+          metadataLoader.expire({ pubkey: entry.req.pubkey }, BLANK_TTL)
           entry.resolve(bareNostrUser(entry.req.pubkey))
         }
       }
